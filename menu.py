@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import ssl
 import subprocess as sp
 import sys
@@ -14,7 +15,8 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = '0.2'
+VERSION = '0.3'
+CREDENTIALS = ('config.json','local.crt','local.key','peer.crt')
 ROOT = Path('/etc/azari')
 COLOR = sys.stdout.isatty() and not os.getenv('NO_COLOR') and os.getenv('TERM') != 'dumb'
 NAME = re.compile(r'[a-z][a-z0-9_-]{0,30}\Z')
@@ -70,36 +72,96 @@ def config(p):
     return json.loads(file.read_text()) if file.exists() else {}
 
 
+def reserved_ports(p):
+    """Only Iran profiles listen on these ports; foreign profiles may reuse a target."""
+    reserved = {}
+    for name in profiles():
+        other = ROOT/name
+        if other == p:
+            continue
+        c = config(other)
+        if c.get('role') == 'iran':
+            for key in ('port','service'):
+                if isinstance(c.get(key),int):
+                    reserved[c[key]] = name
+    return reserved
+
+
+def available_port(port, address):
+    with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as sock:
+        try:
+            sock.bind((address,port))
+            return True
+        except OSError:
+            return False
+
+
+def suggested_port(start, reserved, address):
+    for port in range(start,65536):
+        if port not in reserved and available_port(port,address):
+            return port
+    raise ValueError('No free port found')
+
+
 def configure(p):
     old = config(p)
-    role = old.get('role') or ask('Role (1 Iran / 2 Foreign)')
+    role = old.get('role') or ask('Choose role: 1 Iran (listen) / 2 Foreign (connect)')
     role = {'1':'iran','2':'foreign'}.get(role,role)
     if role not in ('iran','foreign'):
         raise ValueError('Choose iran or foreign')
+    print(style(f'Profile {p.name} | {role.upper()}','1;96'))
+    print('Enter keeps the saved value. Each peer pair has its own certificates.')
     host = ''
-    if role == 'foreign':
+    ir = role == 'iran'
+    if not ir:
         host = ask('Iran IPv4 or hostname',old.get('host') or None)
         if not re.fullmatch('[a-zA-Z0-9.-]+',host):
             raise ValueError('Invalid host')
-    port = number('Iran TLS port',old.get('port',24443),1024,65535)
-    ir = role == 'iran'
-    service = number('Iran local entry' if ir else 'Foreign local target',
-                     old.get('service',19090 if ir else 20001),1024 if ir else 1,65535)
-    if ir and port == service:
-        raise ValueError('Choose distinct ports')
-    pool = number('Warm connections',old.get('pool',16),1,128)
+    reserved = reserved_ports(p) if ir else {}
+    if ir:
+        default_port = old['port'] if 'port' in old else suggested_port(24443,reserved,'0.0.0.0')
+    else:
+        default_port = old.get('port',24443)
+    port = number('Iran TLS port' if ir else 'Iran TLS port (match remote profile)',default_port,1024,65535)
+    if ir:
+        default_service = old['service'] if 'service' in old else suggested_port(19090,reserved | {port:p.name},'127.0.0.1')
+    else:
+        default_service = old.get('service',20001)
+    service = number('Iran local entry (Xray outbound)' if ir else 'Foreign local target (Xray inbound)',
+                     default_service,1024 if ir else 1,65535)
+    if ir:
+        if port == service:
+            raise ValueError('TLS port and local entry must be distinct')
+        for key,value,address in [('port',port,'0.0.0.0'),('service',service,'127.0.0.1')]:
+            if value in reserved:
+                raise ValueError(f'Port {value} is reserved by profile {reserved[value]}')
+            if old.get(key) != value and not available_port(value,address):
+                raise ValueError(f'Local port {value} is already occupied')
+    pool = number('Warm connections (match peer)',old.get('pool',16),1,128)
     limit = number('Session limit',old.get('limit',512),1,8192)
+    updated = dict(old,role=role,host=host,port=port,service=service,pool=pool,limit=limit)
+    print('Connection summary:')
+    print(f'  {role.upper()} | TLS {port} | localhost:{service} | pool {pool}')
+    if not ir:
+        print(f'  Connect to {host}:{port}; forward to 127.0.0.1:{service}')
+    else:
+        print(f'  Foreign connects to TCP {port}; local Xray connects to 127.0.0.1:{service}')
+    if updated == old:
+        print('No settings changed.')
+        return False
+    if ask('Save these settings? (Y/n)','Y').lower() not in ('y','yes'):
+        return False
     p.mkdir(mode=0o700,exist_ok=True)
     if not old:
         if (p/'local.key').exists() or (p/'local.crt').exists():
             raise ValueError('Existing identity without configuration; recover it before setup.')
         identity(p,role)
-    updated = dict(old,role=role,host=host,port=port,service=service,pool=pool,limit=limit)
     tmp = p/'new.json'
     tmp.write_text(json.dumps(updated,indent=2)+'\n')
     tmp.chmod(0o600)
     tmp.replace(p/'config.json')
-    print(style('Saved successfully. Apply with option 3 after pairing.','92'))
+    print(style('Saved successfully.','92'))
+    return True
 
 
 def pairing(p):
@@ -108,25 +170,115 @@ def pairing(p):
     print('Public code to copy to peer\n'+base64.b64encode(der).decode())
     value = ask('Peer public code (Enter to keep existing)')
     if not value:
-        return
+        return False
     peer = base64.b64decode(value,validate=True)
     if der == peer:
         raise ValueError('Same identity')
     sp.run(['openssl','x509','-inform','DER','-noout','-subject','-dates'],input=peer,check=True)
     print('Peer SHA256',hashlib.sha256(peer).hexdigest())
     if ask('Matches trusted peer fingerprint? Type YES') == 'YES':
+        pem = ssl.DER_cert_to_PEM_cert(peer)
+        if (p/'peer.crt').exists() and (p/'peer.crt').read_text() == pem:
+            print('Peer certificate unchanged.')
+            return False
         tmp = p/'new.crt'
-        tmp.write_text(ssl.DER_cert_to_PEM_cert(peer))
+        tmp.write_text(pem)
         tmp.replace(p/'peer.crt')
-        print(style('Peer certificate saved. Apply with option 3.','92'))
+        print(style('Peer certificate saved.','92'))
+        return True
+    return False
 
 
 def service_info(unit):
     result = command('systemctl','show',unit,'--no-pager',
-        '--property=ActiveState,SubState,UnitFileState,MainPID,MemoryCurrent,InvocationID')
+        '--property=ActiveState,SubState,UnitFileState,MainPID,MemoryCurrent,InvocationID,ExecMainStartTimestampMonotonic')
     if not result or result.returncode:
         return {}
     return dict(line.split('=',1) for line in result.stdout.splitlines() if '=' in line)
+
+
+
+def credential_directory(pid, unit):
+    return Path('/proc')/pid/'root'/'run'/'credentials'/unit
+
+
+def settings_state(p, unit, info):
+    """Compare disk files to the exact systemd credential snapshot if readable."""
+    if info.get('ActiveState') != 'active':
+        return 'inactive'
+    pid = info.get('MainPID','')
+    if re.fullmatch(r'[1-9][0-9]*',pid):
+        loaded = credential_directory(pid,unit)
+        try:
+            return 'applied' if all((p/f).read_bytes() == (loaded/f).read_bytes() for f in CREDENTIALS) else 'pending'
+        except OSError:
+            pass
+    # Fallback for systems where credential namespace access is denied.
+    try:
+        start = time.time()-time.monotonic()+int(info['ExecMainStartTimestampMonotonic'])/1_000_000
+        if int(info['ExecMainStartTimestampMonotonic']) <= 0:
+            return 'unknown'
+        return 'pending' if any((p/f).stat().st_mtime > start+0.01 for f in CREDENTIALS) else 'time-current'
+    except (OSError,ValueError,KeyError):
+        return 'unknown'
+
+
+def apply(p,unit):
+    if not all((p/f).is_file() for f in CREDENTIALS):
+        print(style('Pair both certificates before starting (option 2).','93'))
+        return False
+    for f in ('local.crt','peer.crt'):
+        if cert_status(p/f) in ('invalid / expired','missing'):
+            raise ValueError(f'Invalid certificate: {f}')
+    info = service_info(unit)
+    active = info.get('ActiveState') in ('active','activating','reloading')
+    if active:
+        if ask('Apply now? This restarts ONLY this tunnel and interrupts its sessions (Y/n)','Y').lower() not in ('y','yes'):
+            print(style('Saved changes remain pending. Use option 3 to apply.','93'))
+            return False
+        run('systemctl','restart',unit)
+    else:
+        if ask('Enable and start this tunnel now? (Y/n)','Y').lower() not in ('y','yes'):
+            print('Start deferred. Use option 3 later.')
+            return False
+        run('systemctl','enable','--now',unit)
+    time.sleep(.4)
+    status = service_info(unit)
+    print('Service:',status.get('ActiveState','unknown'))
+    if status.get('ActiveState') != 'active':
+        print(style('Service did not report active. Check logs (option 5).','93'))
+        return False
+    state = settings_state(p,unit,status)
+    print(style('Configuration status: '+state.upper(),'92' if state=='applied' else '93'))
+    print('Wait for READY channels before testing traffic.')
+    return True
+
+
+def after_change(p,unit):
+    if all((p/f).is_file() for f in CREDENTIALS):
+        apply(p,unit)
+    else:
+        print(style('Setup saved. Pair certificates (option 2) to finish.','93'))
+
+
+def new_tunnel():
+    taken = set(profiles())
+    n = 1
+    while f'tunnel-{n}' in taken:
+        n += 1
+    name = ask('New unique tunnel name','main' if not taken else f'tunnel-{n}')
+    if not NAME.fullmatch(name) or (ROOT/name).exists():
+        raise ValueError('Choose an unused lowercase tunnel name')
+    p = ROOT/name
+    if not configure(p):
+        return None
+    print('Pairing step: copy this public code to the matching peer. Private key stays here.')
+    changed = pairing(p)
+    if changed:
+        after_change(p,'azari@'+name+'.service')
+    else:
+        print('Finish pairing later with option 2 on this profile.')
+    return name
 
 
 def parse_metrics(lines):
@@ -176,14 +328,14 @@ def profiles():
 
 
 def overview():
-    print("PROFILE          ROLE      SERVICE     READY / ACTIVE")
+    print("PROFILE          ROLE      STATE       TLS    LOCAL  READY / ACTIVE")
     for name in profiles():
         unit = "azari@"+name+".service"
         c = config(ROOT/name)
         info = service_info(unit)
         m = metrics(unit,info)
         print(f"{name:<16} {c.get('role','—'):<9} {info.get('ActiveState','unknown'):<11} "
-              f"{m.get('ready','—')} / {m.get('active','—')}")
+              f"{c.get('port','—')!s:<6} {c.get('service','—')!s:<6} {m.get('ready','—')} / {m.get('active','—')} [{settings_state(ROOT/name,unit,info)}]")
 
 
 def live(p,unit):
@@ -244,6 +396,10 @@ def banner(p, unit):
     print(f"  SERVICE  {style(state.upper(),'92' if state=='active' else '93')}  /  AUTOSTART {info.get('UnitFileState','unknown')}")
     print(f"  TLS PORT {c.get('port','—')}  /  LOCAL {c.get('service','—')}  /  POOL {c.get('pool','—')}")
     print(f"  PEER     {style(cert_status(p/'peer.crt'),'36')}  /  LIMIT {c.get('limit','—')}")
+    cfg_state = settings_state(p,unit,info)
+    labels = {'pending':'PENDING - APPLY (3)','applied':'APPLIED','time-current':'NO NEWER FILES (timestamp check)','inactive':'SERVICE NOT RUNNING','unknown':'UNVERIFIED'}
+    print('  CONFIG   '+style(labels[cfg_state],'92' if cfg_state=='applied' else '93'))
+    print(f'  TUNNELS  {len(profiles())} configured  |  [13] New tunnel')
     print(style(line,'36'))
     if m:
         print(f"  READY {style(str(m['ready']),'92')}   ACTIVE {m['active']}   RATE {m['mbps']:.2f} Mbps")
@@ -257,7 +413,8 @@ def banner(p, unit):
     print('  [7] Certificate info   [8] Diagnostics')
     print('  [9] Live traffic       [10] All tunnels')
     print('  [11] Update menu       [12] Archive profile')
-    print('  [0] Switch / new       [q] Exit')
+    print('  [13] New tunnel wizard [0] Switch profile')
+    print('  [q] Exit')
     print(style(line,'36'))
     return info
 
@@ -288,7 +445,12 @@ def main():
         raise SystemExit('Run sudo azari')
     os.umask(0o077)
     ROOT.mkdir(mode=0o700,exist_ok=True)
-    name = 'main'
+    names = profiles()
+    name = 'main' if not names or 'main' in names else names[0]
+    if len(sys.argv)>1:
+        if len(sys.argv)!=2 or not NAME.fullmatch(sys.argv[1]) or sys.argv[1] not in names:
+            raise SystemExit('Usage: azari [existing-profile] or azari --version')
+        name = sys.argv[1]
     while True:
         p = ROOT/name
         unit = 'azari@'+name+'.service'
@@ -298,29 +460,30 @@ def main():
             if op in ('q','Q'):
                 return
             if op == '0':
-                print('Profiles:', ', '.join(profiles()) or '(none)')
-                candidate = ask('Profile (existing or new)',name)
+                names = profiles()
+                for i,profile in enumerate(names,1):
+                    print(f"  {i}) {profile}  {config(ROOT/profile).get('role','—')}")
+                candidate = ask('Select profile by name or number (or Enter to stay)',name)
+                if candidate.isdigit() and 1 <= int(candidate) <= len(names):
+                    candidate = names[int(candidate)-1]
                 if not NAME.fullmatch(candidate):
                     raise ValueError('Use lowercase letters, numbers, hyphen or underscore')
+                if candidate not in names and candidate != name:
+                    raise ValueError('Profile not found. Use option 13 to create a tunnel.')
                 name = candidate
                 continue
             if not op:
                 continue
             if op == '1':
-                configure(p)
+                if configure(p):
+                    after_change(p,unit)
+                elif settings_state(p,unit,service_info(unit)) == 'pending':
+                    print(style('Saved configuration still pending. Use option 3 to apply.','93'))
             elif op == '2':
-                pairing(p)
+                if pairing(p):
+                    after_change(p,unit)
             elif op == '3':
-                for f in ('config.json','local.crt','local.key','peer.crt'):
-                    if not (p/f).is_file():
-                        raise ValueError('Missing '+f)
-                if info.get('ActiveState') == 'active':
-                    if ask('Restart interrupts active sessions. Type YES') != 'YES':
-                        continue
-                    run('systemctl','restart',unit)
-                else:
-                    run('systemctl','enable','--now',unit)
-                print(style('Service command completed. Check readiness above.','92'))
+                apply(p,unit)
             elif op == '4':
                 print(json.dumps(config(p),indent=2))
                 sp.run(['systemctl','status','--no-pager',unit])
@@ -347,6 +510,10 @@ def main():
                 update_menu()
             elif op == '12':
                 archive(p,unit)
+            elif op == '13':
+                selected = new_tunnel()
+                if selected:
+                    name = selected
             else:
                 raise ValueError('Unknown option')
             pause()
