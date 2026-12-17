@@ -12,7 +12,8 @@ import menu
 class ConsoleTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name)/"azari"
+        self.root.mkdir()
         self.mock = patch.object(menu,'ROOT',self.root)
         self.mock.start()
         self.addCleanup(self.mock.stop)
@@ -95,6 +96,56 @@ class ConsoleTests(unittest.TestCase):
         with patch.object(menu,'service_info',return_value={'ActiveState':'active'}),patch.object(menu,'cert_status',return_value='valid date'),patch.object(menu,'ask',return_value='n'),patch.object(menu,'run') as run:
             self.assertFalse(menu.apply(p,'azari@main.service'))
         run.assert_not_called()
+
+    def test_select_profile_by_number_and_cancel(self):
+        self.profile('main','iran',24443,19090)
+        self.profile('second','foreign',24444,20001)
+        with patch.object(menu,'ask',return_value='2'):
+            self.assertEqual(menu.choose_profile('Edit tunnel','main'),'second')
+        with patch.object(menu,'ask',return_value='0'):
+            self.assertIsNone(menu.choose_profile('Delete tunnel','main'))
+
+    def test_edit_preserves_identity_and_other_profile(self):
+        main=self.profile('main','foreign',24443,20001)
+        second=self.profile('second','foreign',24444,20001)
+        original=(main/'config.json').read_bytes()
+        for f in menu.CREDENTIALS[1:]:
+            (second/f).write_text(f)
+        with patch.object(menu,'ask',side_effect=['127.0.0.1','24444','2053','16','512','Y']),patch.object(menu,'after_change') as changed:
+            menu.edit_tunnel('second')
+        changed.assert_called_once_with(second,'azari@second.service')
+        self.assertEqual(menu.config(second)['service'],2053)
+        self.assertEqual((main/'config.json').read_bytes(),original)
+        for f in menu.CREDENTIALS[1:]:
+            self.assertEqual((second/f).read_text(),f)
+
+    def test_delete_requires_exact_confirmation(self):
+        p=self.profile('main','foreign',24443,20001)
+        with patch.object(menu,'ask',return_value='YES'),patch.object(menu,'run') as run:
+            self.assertFalse(menu.archive(p,'azari@main.service'))
+        self.assertTrue(p.exists())
+        run.assert_not_called()
+
+    def test_delete_archives_only_selected_profile(self):
+        main=self.profile('main','iran',24443,19090)
+        p=self.profile('second','iran',24444,19091)
+        (p/'local.key').write_text('test key')
+        with patch.object(menu,'ask',return_value='DELETE second'),patch.object(menu,'run') as run:
+            self.assertTrue(menu.archive(p,'azari@second.service'))
+        run.assert_called_once_with('systemctl','disable','--now','azari@second.service')
+        self.assertFalse(p.exists())
+        self.assertTrue(main.exists())
+        self.assertEqual(menu.profiles(),['main'])
+        archive=self.root.parent/'azari-archive'
+        self.assertEqual(archive.stat().st_mode & 0o777,0o700)
+        self.assertEqual((next(archive.iterdir())/'local.key').read_text(),'test key')
+
+    def test_delete_does_not_move_profile_when_stop_fails(self):
+        p=self.profile('main','foreign',24443,20001)
+        with patch.object(menu,'ask',return_value='DELETE main'),patch.object(menu,'run',side_effect=menu.sp.CalledProcessError(1,'systemctl')):
+            with self.assertRaises(menu.sp.CalledProcessError):
+                menu.archive(p,'azari@main.service')
+        self.assertTrue(p.exists())
 
 
 if __name__=='__main__':

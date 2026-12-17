@@ -15,7 +15,7 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = '0.3'
+VERSION = '0.4'
 CREDENTIALS = ('config.json','local.crt','local.key','peer.crt')
 ROOT = Path('/etc/azari')
 COLOR = sys.stdout.isatty() and not os.getenv('NO_COLOR') and os.getenv('TERM') != 'dumb'
@@ -324,7 +324,7 @@ def logo():
 
 
 def profiles():
-    return sorted(x.name for x in ROOT.iterdir() if x.is_dir() and NAME.fullmatch(x.name))
+    return sorted(x.name for x in ROOT.iterdir() if x.is_dir() and not x.is_symlink() and NAME.fullmatch(x.name))
 
 
 def overview():
@@ -366,17 +366,58 @@ def update_menu():
     os.execv('/usr/local/sbin/azari',['/usr/local/sbin/azari'])
 
 
+def choose_profile(action, current):
+    names = profiles()
+    if not names:
+        print('No tunnels yet. Use option 13 to create one.')
+        return None
+    print(style(action+' | Select tunnel','1;96'))
+    for i,name in enumerate(names,1):
+        c = config(ROOT/name)
+        print(f"  {i}) {name} | {c.get('role','—')} | TLS {c.get('port','—')} | local {c.get('service','—')}")
+    print('  0) Cancel')
+    default = str(names.index(current)+1) if current in names else '0'
+    value = ask('Tunnel number or name',default)
+    if value == '0':
+        return None
+    if value.isdigit() and 1 <= int(value) <= len(names):
+        return names[int(value)-1]
+    if value in names:
+        return value
+    raise ValueError('Profile not found')
+
+
+def edit_tunnel(name):
+    p = ROOT/name
+    unit = 'azari@'+name+'.service'
+    if configure(p):
+        after_change(p,unit)
+    elif settings_state(p,unit,service_info(unit)) == 'pending':
+        print(style('Saved configuration still pending. Use option 3 to apply.','93'))
+
+
 def archive(p,unit):
-    if not p.is_dir():
-        raise ValueError('Profile missing')
-    if ask(f'Stop and archive {p.name}? Type YES') != 'YES':
-        return
-    run('systemctl','disable','--now',unit)
+    if not p.is_dir() or p.is_symlink() or p.parent != ROOT or not NAME.fullmatch(p.name):
+        raise ValueError('Profile missing or invalid')
+    print(style(f'Delete tunnel: {p.name}','1;91'))
+    c = config(p)
+    print(f"  {c.get('role','—')} | TLS {c.get('port','—')} | local {c.get('service','—')}")
+    print('Only this local service will stop. The peer must be managed separately.')
+    print('Configuration and certificates will be moved to a private recovery archive.')
+    if ask(f'Type DELETE {p.name} to confirm') != f'DELETE {p.name}':
+        print('Deletion cancelled.')
+        return False
     target = ROOT.parent/'azari-archive'
     target.mkdir(mode=0o700,exist_ok=True)
+    if target.is_symlink() or not target.is_dir():
+        raise ValueError('Invalid archive directory')
+    target.chmod(0o700)
     dest = target/(p.name+'-'+datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ'))
+    run('systemctl','disable','--now',unit)
     p.rename(dest)
-    print('Archived configuration and certificates at',dest)
+    print(style('Tunnel removed from active profiles.','92'))
+    print('Recovery archive:',dest)
+    return True
 
 
 def banner(p, unit):
@@ -407,12 +448,12 @@ def banner(p, unit):
     else:
         print('  No recent metrics. Start service or wait for a report.')
     print(style(line,'36'))
-    print('  [1] Setup / edit       [2] Pair certificates')
+    print('  [1] Edit tunnel        [2] Pair certificates')
     print('  [3] Start / apply      [4] Refresh / detailed status')
     print('  [5] Live logs          [6] Stop / disable')
     print('  [7] Certificate info   [8] Diagnostics')
     print('  [9] Live traffic       [10] All tunnels')
-    print('  [11] Update menu       [12] Archive profile')
+    print('  [11] Update menu       '+style('[12] Delete tunnel','91'))
     print('  [13] New tunnel wizard [0] Switch profile')
     print('  [q] Exit')
     print(style(line,'36'))
@@ -475,10 +516,10 @@ def main():
             if not op:
                 continue
             if op == '1':
-                if configure(p):
-                    after_change(p,unit)
-                elif settings_state(p,unit,service_info(unit)) == 'pending':
-                    print(style('Saved configuration still pending. Use option 3 to apply.','93'))
+                selected = choose_profile('Edit tunnel',name)
+                if selected:
+                    name = selected
+                    edit_tunnel(name)
             elif op == '2':
                 if pairing(p):
                     after_change(p,unit)
@@ -509,7 +550,11 @@ def main():
             elif op == '11':
                 update_menu()
             elif op == '12':
-                archive(p,unit)
+                selected = choose_profile('Delete tunnel',name)
+                if selected and archive(ROOT/selected,'azari@'+selected+'.service'):
+                    if selected == name:
+                        names = profiles()
+                        name = 'main' if not names or 'main' in names else names[0]
             elif op == '13':
                 selected = new_tunnel()
                 if selected:
