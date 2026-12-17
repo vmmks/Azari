@@ -1,0 +1,25 @@
+[Unit]
+Description=Azari reverse TCP (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+LoadCredential=config.json:/etc/azari/%i/config.json
+LoadCredential=local.key:/etc/azari/%i/local.key
+LoadCredential=local.crt:/etc/azari/%i/local.crt
+LoadCredential=peer.crt:/etc/azari/%i/peer.crt
+ExecStart=/usr/bin/python3 -I /opt/azari/azari.py %d
+Restart=on-failure
+RestartSec=4
+LimitNOFILE=65536
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target
