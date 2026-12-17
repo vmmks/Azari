@@ -15,7 +15,7 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = '0.4'
+VERSION = '0.5'
 CREDENTIALS = ('config.json','local.crt','local.key','peer.crt')
 ROOT = Path('/etc/azari')
 COLOR = sys.stdout.isatty() and not os.getenv('NO_COLOR') and os.getenv('TERM') != 'dumb'
@@ -225,7 +225,7 @@ def settings_state(p, unit, info):
 
 def apply(p,unit):
     if not all((p/f).is_file() for f in CREDENTIALS):
-        print(style('Pair both certificates before starting (option 2).','93'))
+        print(style('Pair both certificates before starting (option 6).','93'))
         return False
     for f in ('local.crt','peer.crt'):
         if cert_status(p/f) in ('invalid / expired','missing'):
@@ -234,19 +234,19 @@ def apply(p,unit):
     active = info.get('ActiveState') in ('active','activating','reloading')
     if active:
         if ask('Apply now? This restarts ONLY this tunnel and interrupts its sessions (Y/n)','Y').lower() not in ('y','yes'):
-            print(style('Saved changes remain pending. Use option 3 to apply.','93'))
+            print(style('Saved changes remain pending. Use option 7 to apply.','93'))
             return False
         run('systemctl','restart',unit)
     else:
         if ask('Enable and start this tunnel now? (Y/n)','Y').lower() not in ('y','yes'):
-            print('Start deferred. Use option 3 later.')
+            print('Start deferred. Use option 7 later.')
             return False
         run('systemctl','enable','--now',unit)
     time.sleep(.4)
     status = service_info(unit)
     print('Service:',status.get('ActiveState','unknown'))
     if status.get('ActiveState') != 'active':
-        print(style('Service did not report active. Check logs (option 5).','93'))
+        print(style('Service did not report active. Check logs (option 11).','93'))
         return False
     state = settings_state(p,unit,status)
     print(style('Configuration status: '+state.upper(),'92' if state=='applied' else '93'))
@@ -258,7 +258,7 @@ def after_change(p,unit):
     if all((p/f).is_file() for f in CREDENTIALS):
         apply(p,unit)
     else:
-        print(style('Setup saved. Pair certificates (option 2) to finish.','93'))
+        print(style('Setup saved. Pair certificates (option 6) to finish.','93'))
 
 
 def new_tunnel():
@@ -277,7 +277,7 @@ def new_tunnel():
     if changed:
         after_change(p,'azari@'+name+'.service')
     else:
-        print('Finish pairing later with option 2 on this profile.')
+        print('Finish pairing later with option 6 on this profile.')
     return name
 
 
@@ -369,7 +369,7 @@ def update_menu():
 def choose_profile(action, current):
     names = profiles()
     if not names:
-        print('No tunnels yet. Use option 13 to create one.')
+        print('No tunnels yet. Use option 1 to create one.')
         return None
     print(style(action+' | Select tunnel','1;96'))
     for i,name in enumerate(names,1):
@@ -393,7 +393,7 @@ def edit_tunnel(name):
     if configure(p):
         after_change(p,unit)
     elif settings_state(p,unit,service_info(unit)) == 'pending':
-        print(style('Saved configuration still pending. Use option 3 to apply.','93'))
+        print(style('Saved configuration still pending. Use option 7 to apply.','93'))
 
 
 def archive(p,unit):
@@ -420,6 +420,42 @@ def archive(p,unit):
     return True
 
 
+MENU_GROUPS = (
+    ('TUNNEL MANAGEMENT', '96', (
+        ('1', 'Install / create tunnel'),
+        ('2', 'Edit tunnel'),
+        ('3', 'Delete tunnel'),
+        ('4', 'All tunnels'),
+        ('5', 'Switch profile'),
+    )),
+    ('SERVICE CONTROL', '92', (
+        ('6', 'Pair certificates'),
+        ('7', 'Start / restart / apply'),
+        ('8', 'Stop / disable'),
+    )),
+    ('MONITORING', '94', (
+        ('9', 'Detailed status'),
+        ('10', 'Live traffic'),
+        ('11', 'Live logs'),
+    )),
+    ('MAINTENANCE', '93', (
+        ('12', 'Diagnostics'),
+        ('13', 'Certificate info'),
+        ('14', 'Update menu'),
+    )),
+)
+
+
+def print_menu():
+    for heading, color, items in MENU_GROUPS:
+        print(style('  '+heading,'1;'+color))
+        for key, label in items:
+            ink = '91' if key in ('3','8') else color
+            print('  '+style(f'[{key:>2}]',ink)+'  '+label)
+        print()
+    print('  [ 0]  Exit')
+
+
 def banner(p, unit):
     clear()
     c = config(p)
@@ -438,9 +474,9 @@ def banner(p, unit):
     print(f"  TLS PORT {c.get('port','—')}  /  LOCAL {c.get('service','—')}  /  POOL {c.get('pool','—')}")
     print(f"  PEER     {style(cert_status(p/'peer.crt'),'36')}  /  LIMIT {c.get('limit','—')}")
     cfg_state = settings_state(p,unit,info)
-    labels = {'pending':'PENDING - APPLY (3)','applied':'APPLIED','time-current':'NO NEWER FILES (timestamp check)','inactive':'SERVICE NOT RUNNING','unknown':'UNVERIFIED'}
+    labels = {'pending':'PENDING - APPLY (7)','applied':'APPLIED','time-current':'NO NEWER FILES (timestamp check)','inactive':'SERVICE NOT RUNNING','unknown':'UNVERIFIED'}
     print('  CONFIG   '+style(labels[cfg_state],'92' if cfg_state=='applied' else '93'))
-    print(f'  TUNNELS  {len(profiles())} configured  |  [13] New tunnel')
+    print(f'  TUNNELS  {len(profiles())} configured')
     print(style(line,'36'))
     if m:
         print(f"  READY {style(str(m['ready']),'92')}   ACTIVE {m['active']}   RATE {m['mbps']:.2f} Mbps")
@@ -448,14 +484,7 @@ def banner(p, unit):
     else:
         print('  No recent metrics. Start service or wait for a report.')
     print(style(line,'36'))
-    print('  [1] Edit tunnel        [2] Pair certificates')
-    print('  [3] Start / apply      [4] Refresh / detailed status')
-    print('  [5] Live logs          [6] Stop / disable')
-    print('  [7] Certificate info   [8] Diagnostics')
-    print('  [9] Live traffic       [10] All tunnels')
-    print('  [11] Update menu       '+style('[12] Delete tunnel','91'))
-    print('  [13] New tunnel wizard [0] Switch profile')
-    print('  [q] Exit')
+    print_menu()
     print(style(line,'36'))
     return info
 
@@ -498,9 +527,9 @@ def main():
         try:
             info = banner(p,unit)
             op = ask('Select')
-            if op in ('q','Q'):
+            if op in ('0','q','Q'):
                 return
-            if op == '0':
+            if op == '5':
                 names = profiles()
                 for i,profile in enumerate(names,1):
                     print(f"  {i}) {profile}  {config(ROOT/profile).get('role','—')}")
@@ -510,55 +539,55 @@ def main():
                 if not NAME.fullmatch(candidate):
                     raise ValueError('Use lowercase letters, numbers, hyphen or underscore')
                 if candidate not in names and candidate != name:
-                    raise ValueError('Profile not found. Use option 13 to create a tunnel.')
+                    raise ValueError('Profile not found. Use option 1 to create a tunnel.')
                 name = candidate
                 continue
             if not op:
                 continue
             if op == '1':
+                selected = new_tunnel()
+                if selected:
+                    name = selected
+            elif op == '2':
                 selected = choose_profile('Edit tunnel',name)
                 if selected:
                     name = selected
                     edit_tunnel(name)
-            elif op == '2':
-                if pairing(p):
-                    after_change(p,unit)
             elif op == '3':
-                apply(p,unit)
-            elif op == '4':
-                print(json.dumps(config(p),indent=2))
-                sp.run(['systemctl','status','--no-pager',unit])
-            elif op == '5':
-                print('Ctrl+C returns to menu.')
-                sp.run(['journalctl','-fu',unit,'--no-pager'])
-                continue
-            elif op == '6':
-                if ask('Stop and disable this profile? Type YES') != 'YES':
-                    continue
-                run('systemctl','disable','--now',unit)
-            elif op == '7':
-                for f in ('local.crt','peer.crt'):
-                    print('\n'+f,flush=True)
-                    sp.run(['openssl','x509','-in',p/f,'-noout','-subject','-dates','-fingerprint','-sha256'])
-            elif op == '8':
-                diagnostics(p,unit)
-            elif op == '9':
-                live(p,unit)
-                continue
-            elif op == '10':
-                overview()
-            elif op == '11':
-                update_menu()
-            elif op == '12':
                 selected = choose_profile('Delete tunnel',name)
                 if selected and archive(ROOT/selected,'azari@'+selected+'.service'):
                     if selected == name:
                         names = profiles()
                         name = 'main' if not names or 'main' in names else names[0]
+            elif op == '4':
+                overview()
+            elif op == '6':
+                if pairing(p):
+                    after_change(p,unit)
+            elif op == '7':
+                apply(p,unit)
+            elif op == '8':
+                if ask('Stop and disable this profile? Type YES') != 'YES':
+                    continue
+                run('systemctl','disable','--now',unit)
+            elif op == '9':
+                print(json.dumps(config(p),indent=2))
+                sp.run(['systemctl','status','--no-pager',unit])
+            elif op == '10':
+                live(p,unit)
+                continue
+            elif op == '11':
+                print('Ctrl+C returns to menu.')
+                sp.run(['journalctl','-fu',unit,'--no-pager'])
+                continue
+            elif op == '12':
+                diagnostics(p,unit)
             elif op == '13':
-                selected = new_tunnel()
-                if selected:
-                    name = selected
+                for f in ('local.crt','peer.crt'):
+                    print('\n'+f,flush=True)
+                    sp.run(['openssl','x509','-in',p/f,'-noout','-subject','-dates','-fingerprint','-sha256'])
+            elif op == '14':
+                update_menu()
             else:
                 raise ValueError('Unknown option')
             pause()

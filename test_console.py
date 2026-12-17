@@ -147,6 +147,25 @@ class ConsoleTests(unittest.TestCase):
                 menu.archive(p,'azari@main.service')
         self.assertTrue(p.exists())
 
+    def test_menu_order(self):
+        items = [item for _,_,group in menu.MENU_GROUPS for item in group]
+        self.assertEqual([key for key,_ in items],[str(i) for i in range(1,15)])
+        self.assertEqual(items[0],('1','Install / create tunnel'))
+        self.assertEqual(items[1],('2','Edit tunnel'))
+        self.assertEqual(items[2],('3','Delete tunnel'))
+        self.assertEqual(items[-1],('14','Update menu'))
+
+    def test_new_menu_dispatch(self):
+        self.profile('main','iran',24443,19090)
+        unit='azari@main.service'
+        with patch.object(menu.os,'getuid',return_value=0),patch.object(menu.os,'umask'),patch.object(menu.sys,'argv',['azari']),patch.object(menu,'banner'),patch.object(menu,'pause'),patch.object(menu,'ask',side_effect=['1','2','3','7','14','0']),patch.object(menu,'choose_profile',return_value='main'),patch.object(menu,'new_tunnel',return_value=None) as new,patch.object(menu,'edit_tunnel') as edit,patch.object(menu,'archive',return_value=False) as delete,patch.object(menu,'apply') as apply,patch.object(menu,'update_menu') as update:
+            menu.main()
+        new.assert_called_once_with()
+        edit.assert_called_once_with('main')
+        delete.assert_called_once_with(self.root/'main',unit)
+        apply.assert_called_once_with(self.root/'main',unit)
+        update.assert_called_once_with()
+
 
 if __name__=='__main__':
     unittest.main()
