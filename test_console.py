@@ -167,5 +167,36 @@ class ConsoleTests(unittest.TestCase):
         update.assert_called_once_with()
 
 
+
+    def test_auto_addresses(self):
+        for i in (1,2):
+            p=self.root/f'tunnel-{i}'
+            with patch('builtins.input',side_effect=['1','','','','','','']),patch.object(menu,'identity'),patch.object(menu,'available_port',return_value=True):
+                self.assertTrue(menu.configure(p))
+            self.assertEqual(menu.endpoint(menu.config(p)),f'127.10.10.{i}:19090')
+
+    def test_local_conflict(self):
+        self.profile('main','iran',24443,19090)
+        with patch('builtins.input',side_effect=['1','24444','127.0.0.1','19090']),patch.object(menu,'available_port',return_value=True):
+            with self.assertRaisesRegex(ValueError,'conflicts'):
+                menu.configure(self.root/'new')
+
+    def test_loopback_only(self):
+        import azari
+        for validator in (menu.loopback,azari.loopback):
+            for bad in ['0.0.0.0','8.8.8.8','localhost','::1',None]:
+                with self.assertRaises(ValueError):
+                    validator(bad)
+
+    def test_legacy_edit(self):
+        p=self.profile('main','iran',24443,19090)
+        with patch('builtins.input',return_value=''):
+            self.assertFalse(menu.configure(p))
+        self.assertEqual(menu.endpoint(menu.config(p)),'127.0.0.1:19090')
+        with patch('builtins.input',side_effect=['','127.10.10.7','','','','']),patch.object(menu,'available_port',return_value=True):
+            self.assertTrue(menu.configure(p))
+        self.assertEqual(menu.endpoint(menu.config(p)),'127.10.10.7:19090')
+
+
 if __name__=='__main__':
     unittest.main()

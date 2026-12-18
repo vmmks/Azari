@@ -10,8 +10,10 @@ install -d -m 700 /etc/azari
 install -d -m 755 /opt/azari /usr/local/sbin /usr/local/bin
 if [[ ${1:-} == --menu-only ]]; then
     test -f /opt/azari/azari.py && test -f /etc/systemd/system/azari@.service || { echo 'Existing Azari installation required'; exit 1; }
+    grep -q '^def loopback(' /opt/azari/azari.py || { echo 'Local IP requires core 0.6. Run sudo bash install.sh without --menu-only.'; exit 1; }
 else
-    install -m 644 azari.py /opt/azari/
+    install -m 644 azari.py /opt/azari/.azari-new
+    mv -f /opt/azari/.azari-new /opt/azari/azari.py
     install -m 644 azari@.service /etc/systemd/system/
     systemctl daemon-reload
 fi

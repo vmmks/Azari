@@ -22,7 +22,8 @@ def ports(n):
 async def check(shared):
     with tempfile.TemporaryDirectory() as td:
         root=Path(td)
-        tls1,tls2,entry1,entry2,target1,target2=ports(6)
+        tls1,tls2,entry1,target1,target2=ports(5)
+        entry2=entry1
         pairs=[(tls1,entry1,target1),(tls2,entry2,target1 if shared else target2)]
         server=[]
         procs=[]
@@ -42,7 +43,7 @@ async def check(shared):
                 for p,role,service in [(ir,'iran',entry),(fo,'foreign',target)]:
                     p.mkdir()
                     menu.identity(p,role)
-                    (p/'config.json').write_text(json.dumps(dict(role=role,host='127.0.0.1',bind='127.0.0.1',port=tls,service=service,pool=4,limit=64)))
+                    (p/'config.json').write_text(json.dumps(dict(role=role,local_ip=f'127.10.10.{i+1}' if role=='iran' else '127.0.0.1',host='127.0.0.1',bind='127.0.0.1',port=tls,service=service,pool=4,limit=64)))
                 for p,peer in [(ir,fo),(fo,ir)]:
                     (p/'peer.crt').write_bytes((peer/'local.crt').read_bytes())
                 for p in (ir,fo):
@@ -50,8 +51,8 @@ async def check(shared):
                     procs.append(proc)
                     await a.sleep(.35)
                     assert proc.returncode is None
-            async def session(entry,target):
-                r,w=await a.open_connection('127.0.0.1',entry)
+            async def session(i,entry,target):
+                r,w=await a.open_connection(f'127.10.10.{i+1}',entry)
                 try:
                     w.write(b'azari'*12345)
                     await w.drain()
@@ -60,7 +61,7 @@ async def check(shared):
                 finally:
                     w.close()
                     await w.wait_closed()
-            await a.gather(*(session(entry,target) for _,entry,target in pairs for _ in range(8)))
+            await a.gather(*(session(i,entry,target) for i,(_,entry,target) in enumerate(pairs) for _ in range(8)))
             print('PASS concurrent pairs with '+('shared' if shared else 'distinct')+' foreign local target')
         finally:
             for s in server:

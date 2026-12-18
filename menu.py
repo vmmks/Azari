@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import json
+import ipaddress
 import os
 import re
 import shutil
@@ -15,7 +16,7 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = '0.5'
+VERSION = '0.6'
 CREDENTIALS = ('config.json','local.crt','local.key','peer.crt')
 ROOT = Path('/etc/azari')
 COLOR = sys.stdout.isatty() and not os.getenv('NO_COLOR') and os.getenv('TERM') != 'dumb'
@@ -72,19 +73,41 @@ def config(p):
     return json.loads(file.read_text()) if file.exists() else {}
 
 
-def reserved_ports(p):
-    """Only Iran profiles listen on these ports; foreign profiles may reuse a target."""
-    reserved = {}
+def loopback(value):
+    if not isinstance(value, str) or not ipaddress.IPv4Address(value).is_loopback or value in ('127.0.0.0','127.255.255.255'):
+        raise ValueError('Local IP must be a loopback IPv4 address (127.x.x.x)')
+    return value
+
+
+def local_ip(c):
+    return c.get('local_ip','127.0.0.1') if c.get('role') == 'iran' else '127.0.0.1'
+
+
+def endpoint(c):
+    return f"{local_ip(c)}:{c['service']}" if 'service' in c else '—'
+
+
+def other_entries(p):
     for name in profiles():
-        other = ROOT/name
-        if other == p:
-            continue
-        c = config(other)
-        if c.get('role') == 'iran':
-            for key in ('port','service'):
-                if isinstance(c.get(key),int):
-                    reserved[c[key]] = name
+        if ROOT/name != p:
+            c = config(ROOT/name)
+            if c.get('role') == 'iran':
+                yield name,c
+
+
+def reserved_ports(p, address=None):
+    reserved = {}
+    for name,c in other_entries(p):
+        reserved[c['port']] = name
+        if address is None or local_ip(c) == address:
+            reserved[c['service']] = name
     return reserved
+
+
+def next_ip(p):
+    taken = {local_ip(c) for _,c in other_entries(p)}
+    return next((f'127.10.10.{n}' for n in range(1,255)
+                 if f'127.10.10.{n}' not in taken), None)
 
 
 def available_port(port, address):
@@ -124,28 +147,34 @@ def configure(p):
         default_port = old.get('port',24443)
     port = number('Iran TLS port' if ir else 'Iran TLS port (match remote profile)',default_port,1024,65535)
     if ir:
-        default_service = old['service'] if 'service' in old else suggested_port(19090,reserved | {port:p.name},'127.0.0.1')
-    else:
-        default_service = old.get('service',20001)
-    service = number('Iran local entry (Xray outbound)' if ir else 'Foreign local target (Xray inbound)',
-                     default_service,1024 if ir else 1,65535)
-    if ir:
+        if port in reserved:
+            raise ValueError(f'Port {port} is reserved by profile {reserved[port]}')
+        if old.get('port') != port and not available_port(port,'0.0.0.0'):
+            raise ValueError(f'TLS port {port} is already occupied')
+        address = loopback(ask('Iran local IP (Xray outbound)',local_ip(old) if old else next_ip(p)))
+        local_reserved = reserved_ports(p,address)
+        default_service = old['service'] if old else suggested_port(19090,local_reserved | {port:p.name},address)
+        service = number('Iran local port (Xray outbound)',default_service,1024,65535)
         if port == service:
             raise ValueError('TLS port and local entry must be distinct')
-        for key,value,address in [('port',port,'0.0.0.0'),('service',service,'127.0.0.1')]:
-            if value in reserved:
-                raise ValueError(f'Port {value} is reserved by profile {reserved[value]}')
-            if old.get(key) != value and not available_port(value,address):
-                raise ValueError(f'Local port {value} is already occupied')
+        if service in local_reserved:
+            raise ValueError(f'{address}:{service} conflicts with profile {local_reserved[service]}')
+        if (local_ip(old),old.get('service')) != (address,service) and not available_port(service,address):
+            raise ValueError(f'Cannot bind {address}:{service}')
+    else:
+        address = '127.0.0.1'
+        service = number('Foreign local target (Xray inbound)',old.get('service',20001),1,65535)
     pool = number('Warm connections (match peer)',old.get('pool',16),1,128)
     limit = number('Session limit',old.get('limit',512),1,8192)
     updated = dict(old,role=role,host=host,port=port,service=service,pool=pool,limit=limit)
+    if ir and (not old or 'local_ip' in old or address != local_ip(old)):
+        updated['local_ip'] = address
     print('Connection summary:')
-    print(f'  {role.upper()} | TLS {port} | localhost:{service} | pool {pool}')
+    print(f'  {role.upper()} | TLS {port} | {address}:{service} | pool {pool}')
     if not ir:
         print(f'  Connect to {host}:{port}; forward to 127.0.0.1:{service}')
     else:
-        print(f'  Foreign connects to TCP {port}; local Xray connects to 127.0.0.1:{service}')
+        print(f'  Foreign connects to TCP {port}; local Xray connects to {address}:{service}')
     if updated == old:
         print('No settings changed.')
         return False
@@ -328,14 +357,14 @@ def profiles():
 
 
 def overview():
-    print("PROFILE          ROLE      STATE       TLS    LOCAL  READY / ACTIVE")
+    print("PROFILE          ROLE      STATE       TLS    LOCAL ENDPOINT          READY / ACTIVE")
     for name in profiles():
         unit = "azari@"+name+".service"
         c = config(ROOT/name)
         info = service_info(unit)
         m = metrics(unit,info)
         print(f"{name:<16} {c.get('role','—'):<9} {info.get('ActiveState','unknown'):<11} "
-              f"{c.get('port','—')!s:<6} {c.get('service','—')!s:<6} {m.get('ready','—')} / {m.get('active','—')} [{settings_state(ROOT/name,unit,info)}]")
+              f"{c.get('port','—')!s:<6} {endpoint(c):<22} {m.get('ready','—')} / {m.get('active','—')} [{settings_state(ROOT/name,unit,info)}]")
 
 
 def live(p,unit):
@@ -360,6 +389,8 @@ def update_menu():
         return
     with tempfile.TemporaryDirectory(prefix='azari-update-') as d:
         run('git','clone','--depth','1','--branch','main','https://github.com/vmmks/Azari.git',d)
+        if 'def loopback(' not in (Path(d)/'azari.py').read_text() or 'def next_ip(' not in (Path(d)/'menu.py').read_text():
+            raise ValueError('Remote version lacks local IP support. Update cancelled.')
         env = dict(os.environ,AZARI_NO_MENU='1')
         sp.run(['bash',str(Path(d)/'install.sh'),'--menu-only'],check=True,env=env)
     print("Menu updated. Reopening the console; tunnel services unchanged.",flush=True)
@@ -374,7 +405,7 @@ def choose_profile(action, current):
     print(style(action+' | Select tunnel','1;96'))
     for i,name in enumerate(names,1):
         c = config(ROOT/name)
-        print(f"  {i}) {name} | {c.get('role','—')} | TLS {c.get('port','—')} | local {c.get('service','—')}")
+        print(f"  {i}) {name} | {c.get('role','—')} | TLS {c.get('port','—')} | local {endpoint(c)}")
     print('  0) Cancel')
     default = str(names.index(current)+1) if current in names else '0'
     value = ask('Tunnel number or name',default)
@@ -401,7 +432,7 @@ def archive(p,unit):
         raise ValueError('Profile missing or invalid')
     print(style(f'Delete tunnel: {p.name}','1;91'))
     c = config(p)
-    print(f"  {c.get('role','—')} | TLS {c.get('port','—')} | local {c.get('service','—')}")
+    print(f"  {c.get('role','—')} | TLS {c.get('port','—')} | local {endpoint(c)}")
     print('Only this local service will stop. The peer must be managed separately.')
     print('Configuration and certificates will be moved to a private recovery archive.')
     if ask(f'Type DELETE {p.name} to confirm') != f'DELETE {p.name}':
@@ -471,7 +502,7 @@ def banner(p, unit):
     state = info.get('ActiveState','unknown')
     print(f"  PROFILE  {p.name:<14} ROLE  {c.get('role','not set').upper()}")
     print(f"  SERVICE  {style(state.upper(),'92' if state=='active' else '93')}  /  AUTOSTART {info.get('UnitFileState','unknown')}")
-    print(f"  TLS PORT {c.get('port','—')}  /  LOCAL {c.get('service','—')}  /  POOL {c.get('pool','—')}")
+    print(f"  TLS PORT {c.get('port','—')}  /  LOCAL {endpoint(c)}  /  POOL {c.get('pool','—')}")
     print(f"  PEER     {style(cert_status(p/'peer.crt'),'36')}  /  LIMIT {c.get('limit','—')}")
     cfg_state = settings_state(p,unit,info)
     labels = {'pending':'PENDING - APPLY (7)','applied':'APPLIED','time-current':'NO NEWER FILES (timestamp check)','inactive':'SERVICE NOT RUNNING','unknown':'UNVERIFIED'}

@@ -1,7 +1,8 @@
-"""Azari 0.1 | One mutually authenticated reverse TLS channel per TCP session."""
+"""Azari 0.6 | One mutually authenticated reverse TLS channel per TCP session."""
 import asyncio as a
 import collections
 import json
+import ipaddress
 import logging
 import random
 import socket
@@ -167,7 +168,7 @@ async def iran(c, ctx):
 
     listener = await a.start_server(remote, c.get('bind','0.0.0.0'), c['port'], ssl=ctx,
                                     ssl_handshake_timeout=7, backlog=512)
-    proxy = await a.start_server(local, '127.0.0.1', c['service'], backlog=512)
+    proxy = await a.start_server(local, c['local_ip'], c['service'], backlog=512)
     async with listener, proxy:
         await a.gather(listener.serve_forever(), proxy.serve_forever())
 
@@ -239,6 +240,12 @@ async def report():
         stamp, before = now, total
 
 
+def loopback(value):
+    if not isinstance(value, str) or not ipaddress.IPv4Address(value).is_loopback or value in ('127.0.0.0','127.255.255.255'):
+        raise ValueError('Local IP must be a loopback IPv4 address (127.x.x.x)')
+    return value
+
+
 async def main(root):
     c = json.loads((root / 'config.json').read_text())
     for name, lo, hi in [('pool', 1, 128), ('limit', 1, 8192),
@@ -250,8 +257,11 @@ async def main(root):
     server = c['role'] == 'iran'
     if server and (c['port'] == c['service'] or c['service'] < 1024):
         raise ValueError('local port')
+    if server:
+        c['local_ip'] = loopback(c.get('local_ip','127.0.0.1'))
+        log('Iran local entry %s:%d', c['local_ip'], c['service'])
     ctx = context(root, server)
-    log('Azari 0.1 | %s | TLS 1.3 | pool=%d', c['role'], c['pool'])
+    log('Azari 0.6 | %s | TLS 1.3 | pool=%d', c['role'], c['pool'])
     await a.gather(report(), (iran if server else foreign)(c, ctx))
 
 
